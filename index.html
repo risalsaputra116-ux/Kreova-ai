@@ -414,40 +414,136 @@ document.getElementById('copyPosterPrompt').onclick=async()=>{
  const prompt=document.getElementById('posterPrompt').textContent.trim();if(!prompt||prompt.startsWith('Isi tema')){alert('Buat prompt terlebih dahulu.');return}
  try{await navigator.clipboard.writeText(prompt);alert('Prompt AI berhasil disalin.')}catch(e){alert('Clipboard tidak tersedia; pilih teks prompt lalu salin manual.')}
 };
-
-// KREOVA AI image generation via Puter.js (user-authenticated provider)
+// KREOVA AI IMAGE: model sendiri melalui Kaggle FastAPI + Supabase auth/quota
+const KREOVA_IMAGE_API='https://affair-twiki-coordinates-clients.trycloudflare.com';
 let aiGeneratedBlob=null;
 let aiGeneratedObjectUrl=null;
 let aiGeneratedSourceUrl=null;
+
 function setAiImageStatus(message,type='warn'){
-  const el=document.getElementById('aiImageStatus');if(!el)return;
-  el.textContent=message;el.className='ai-status '+(type==='good'?'good':'warn');
+  const el=document.getElementById('aiImageStatus');
+  if(!el)return;
+  el.textContent=message;
+  el.className='ai-status '+(type==='good'?'good':'warn');
 }
-function puterAvailable(){return typeof window.puter!=='undefined'&&puter.ai&&typeof puter.ai.txt2img==='function'}
+
 document.getElementById('generateAiImage').onclick=async()=>{
-  const prompt=document.getElementById('aiImagePrompt').value.trim();if(!prompt){alert('Tulis deskripsi gambar terlebih dahulu.');return}
-  if(!puterAvailable()){setAiImageStatus('SDK Puter tidak berhasil dimuat. Periksa internet atau coba refresh halaman.');return}
-  const model='gpt-image-2.6-flare';
-  const button=document.getElementById('generateAiImage');button.disabled=true;button.textContent='Menghasilkan gambar...';
-  aiGeneratedBlob=null;aiGeneratedSourceUrl=null;
-  if(aiGeneratedObjectUrl){URL.revokeObjectURL(aiGeneratedObjectUrl);aiGeneratedObjectUrl=null}
-  const imgEl=document.getElementById('aiImagePreview');imgEl.removeAttribute('src');
+  const prompt=document.getElementById('aiImagePrompt').value.trim();
+  if(!prompt){alert('Tulis deskripsi gambar terlebih dahulu.');return}
+  if(!kreovaSb){
+    setAiImageStatus('Koneksi Supabase belum siap. Muat ulang halaman.');
+    return;
+  }
+
+  const {data:{session},error:sessionError}=await kreovaSb.auth.getSession();
+  if(sessionError||!session?.access_token){
+    setAiImageStatus('Silakan login ke akun KREOVA terlebih dahulu.');
+    return;
+  }
+
+  const button=document.getElementById('generateAiImage');
+  button.disabled=true;
+  button.textContent='Menghasilkan gambar...';
+  aiGeneratedBlob=null;
+  aiGeneratedSourceUrl=null;
+
+  if(aiGeneratedObjectUrl){
+    URL.revokeObjectURL(aiGeneratedObjectUrl);
+    aiGeneratedObjectUrl=null;
+  }
+
+  const imgEl=document.getElementById('aiImagePreview');
+  imgEl.removeAttribute('src');
   document.getElementById('aiImagePreviewWrap').classList.add('hide');
-  document.getElementById('downloadAiImage').disabled=true;document.getElementById('useAiImageAsPoster').disabled=true;
-  setAiImageStatus('Menyiapkan Puter AI... Jika belum login, jendela login akan muncul. Penggunaan mengikuti kuota/biaya akun Puter.');
+  document.getElementById('downloadAiImage').disabled=true;
+  document.getElementById('useAiImageAsPoster').disabled=true;
+
+  setAiImageStatus('Menghubungi mesin gambar KREOVA. Proses dapat memerlukan beberapa menit...');
+
   try{
-    if(!puter.auth.isSignedIn())await puter.auth.signIn();
-    setAiImageStatus('Mengirim prompt ke Puter AI. Tunggu proses selesai...');
-    const image=await puter.ai.txt2img(prompt+', realistic cinematic composition, detailed, no text or watermark',{model});
-    const src=image&&image.src?image.src:String(image||'');if(!src)throw new Error('Puter tidak mengembalikan gambar.');
-    aiGeneratedSourceUrl=src;imgEl.src=src;
-    await new Promise((resolve,reject)=>{imgEl.onload=resolve;imgEl.onerror=()=>reject(new Error('Gambar berhasil dikembalikan tetapi gagal ditampilkan.'));if(imgEl.complete&&imgEl.naturalWidth)resolve()});
+    const response=await fetch(KREOVA_IMAGE_API+'/generate-user',{
+      method:'POST',
+      headers:{
+        'Content-Type':'application/json',
+        'Authorization':'Bearer '+session.access_token,
+        'apikey':SUPABASE_PUBLIC_KEY
+      },
+      body:JSON.stringify({prompt})
+    });
+
+    if(!response.ok){
+      let message='Server gagal membuat gambar (HTTP '+response.status+').';
+      try{
+        const detail=await response.json();
+        if(detail?.detail)message=detail.detail;
+      }catch{}
+      if(response.status===401)message='Sesi login tidak valid. Silakan login ulang.';
+      if(response.status===429)message='Kuota gambar harian sudah habis. Silakan coba lagi besok.';
+      throw new Error(message);
+    }
+
+    aiGeneratedBlob=await response.blob();
+    if(!aiGeneratedBlob.type.startsWith('image/')){
+      throw new Error('Server tidak mengirim file gambar yang valid.');
+    }
+
+    aiGeneratedObjectUrl=URL.createObjectURL(aiGeneratedBlob);
+    aiGeneratedSourceUrl=aiGeneratedObjectUrl;
+    imgEl.src=aiGeneratedObjectUrl;
+
+    await new Promise((resolve,reject)=>{
+      imgEl.onload=resolve;
+      imgEl.onerror=()=>reject(new Error('Gambar diterima tetapi gagal ditampilkan.'));
+    });
+
     document.getElementById('aiImagePreviewWrap').classList.remove('hide');
-    document.getElementById('downloadAiImage').disabled=false;document.getElementById('useAiImageAsPoster').disabled=false;
-    setAiImageStatus('Gambar berhasil dibuat. Unduh atau gunakan sebagai poster.','good');
-  }catch(err){setAiImageStatus('Gagal membuat gambar: '+(err&&err.message?err.message:String(err)));}
-  finally{button.disabled=false;button.textContent='✨ Hasilkan gambar'}
+    document.getElementById('downloadAiImage').disabled=false;
+    document.getElementById('useAiImageAsPoster').disabled=false;
+
+    const used=response.headers.get('X-Kreova-Used');
+    const remaining=response.headers.get('X-Kreova-Remaining');
+
+    setAiImageStatus(
+      'Gambar berhasil dibuat oleh mesin KREOVA.'+
+      (remaining!==null?' Kuota terpakai hari ini: '+used+'. Sisa: '+remaining+'.':''),
+      'good'
+    );
+  }catch(err){
+    setAiImageStatus('Gagal membuat gambar: '+(err?.message||String(err)));
+  }finally{
+    button.disabled=false;
+    button.textContent='✨ Hasilkan gambar';
+  }
 };
+
+document.getElementById('downloadAiImage').onclick=()=>{
+  if(!aiGeneratedBlob||!aiGeneratedObjectUrl){
+    alert('Buat gambar AI terlebih dahulu.');
+    return;
+  }
+  const a=document.createElement('a');
+  a.href=aiGeneratedObjectUrl;
+  a.download='kreova-ai-image.png';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+};
+
+document.getElementById('useAiImageAsPoster').onclick=()=>{
+  if(!aiGeneratedSourceUrl){
+    alert('Buat gambar AI terlebih dahulu.');
+    return;
+  }
+  const img=new Image();
+  img.onload=()=>{
+    posterImage=img;
+    drawPoster();
+    setAiImageStatus('Gambar AI sudah dipasang sebagai latar poster. Kamu bisa menambahkan judul dan mengunduh poster PNG.','good');
+  };
+  img.onerror=()=>setAiImageStatus('Gambar tidak dapat digunakan sebagai latar poster.');
+  img.src=aiGeneratedSourceUrl;
+};
+
 document.getElementById('downloadAiImage').onclick=async()=>{
   if(!aiGeneratedSourceUrl){alert('Buat gambar AI terlebih dahulu.');return;}
   try{const r=await fetch(aiGeneratedSourceUrl);if(!r.ok)throw new Error('download');aiGeneratedBlob=await r.blob();aiGeneratedObjectUrl=URL.createObjectURL(aiGeneratedBlob);const ext=aiGeneratedBlob.type==='image/jpeg'?'jpg':aiGeneratedBlob.type==='image/webp'?'webp':'png';const a=document.createElement('a');a.href=aiGeneratedObjectUrl;a.download='kreova-ai-image.'+ext;a.click()}catch{const a=document.createElement('a');a.href=aiGeneratedSourceUrl;a.target='_blank';a.rel='noopener';a.download='kreova-ai-image';a.click()}
